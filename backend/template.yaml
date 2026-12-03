@@ -1,0 +1,127 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: AWS Architecture Advisor Kiosk Backend (API Gateway + Lambda + Bedrock + Cognito)
+
+Parameters:
+  KnowledgeBaseId:
+    Type: String
+    Default: A6PWNJ0VNM
+  GuardrailId:
+    Type: String
+    Default: 3sij483ot95v
+  GuardrailVersion:
+    Type: String
+    Default: "1"
+  ModelId:
+    Type: String
+    Default: us.amazon.nova-pro-v1:0
+
+Resources:
+  # 1. Amazon Cognito User Pool (Mandatory TOTP MFA)
+  KioskUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: aws-kiosk-users
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      MfaConfiguration: "ON"
+      EnabledMfas:
+        - SOFTWARE_TOKEN_MFA
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+
+  KioskUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: aws-kiosk-web-client
+      UserPoolId: !Ref KioskUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+
+  # 2. Amazon API Gateway with CORS & Cognito Authorizer
+  KioskApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: aws-kiosk-api
+      StageName: prod
+      Cors:
+        AllowMethods: "'POST,OPTIONS'"
+        AllowHeaders: "'Content-Type,Authorization'"
+        AllowOrigin: "'*'"
+      Auth:
+        Authorizers:
+          CognitoAuthorizer:
+            UserPoolArn: !GetAtt KioskUserPool.Arn
+
+  # 3. Cost Estimator Lambda Tool
+  CostEstimatorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: aws-kiosk-cost-estimator
+      CodeUri: functions/cost_estimator/
+      Handler: app.lambda_handler
+      Runtime: python3.12
+      Timeout: 10
+
+  # 4. Orchestrator Lambda Function
+  OrchestratorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: aws-kiosk-orchestrator
+      CodeUri: functions/orchestrator/
+      Handler: app.lambda_handler
+      Runtime: python3.12
+      Timeout: 30
+      Environment:
+        Variables:
+          KNOWLEDGE_BASE_ID: !Ref KnowledgeBaseId
+          GUARDRAIL_ID: !Ref GuardrailId
+          GUARDRAIL_VERSION: !Ref GuardrailVersion
+          MODEL_ID: !Ref ModelId
+          COST_FUNCTION_NAME: !Ref CostEstimatorFunction
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref CostEstimatorFunction
+        - Statement:
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:ApplyGuardrail
+                - bedrock:Retrieve
+              Resource: "*"
+      Events:
+        PublicAskRoute:
+          Type: Api
+          Properties:
+            RestApiId: !Ref KioskApi
+            Path: /ask
+            Method: post
+        SecureAskRoute:
+          Type: Api
+          Properties:
+            RestApiId: !Ref KioskApi
+            Path: /ask-secure
+            Method: post
+            Auth:
+              Authorizer: CognitoAuthorizer
+
+Outputs:
+  ApiUrl:
+    Description: Base URL for API Gateway
+    Value: !Sub "https://${KioskApi}.execute-api.${AWS::Region}.amazonaws.com/prod"
+  UserPoolId:
+    Description: Cognito User Pool ID
+    Value: !Ref KioskUserPool
+  UserPoolClientId:
+    Description: Cognito Web Client ID
+    Value: !Ref KioskUserPoolClient
